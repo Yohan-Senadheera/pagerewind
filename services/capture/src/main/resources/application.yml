@@ -43,6 +43,7 @@ pagerewind:
     record-label: pagerewind.dev/record
     window: 15m
     max-lines-per-container: 2000
+    max-error-lines-per-container: 200
     max-buffer-size: 256MB
     deleted-pod-retention: 30m
     change-retention: 7d

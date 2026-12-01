@@ -16,7 +16,7 @@ class LogBufferTest {
     private static final ContainerKey WORKER = new ContainerKey("shop", "worker-0", "worker");
 
     private static LogBuffer buffer(int maxLines, long maxBytes) {
-        return new LogBuffer(new Redactor(List.of()), Duration.ofMinutes(15), maxLines, maxBytes, Duration.ofMinutes(30));
+        return new LogBuffer(new Redactor(List.of()), Duration.ofMinutes(15), maxLines, 20, maxBytes, Duration.ofMinutes(30));
     }
 
     private static List<String> texts(LogBuffer buffer, ContainerKey key) {
@@ -105,5 +105,80 @@ class LogBufferTest {
         buffer.append(API, T0.plusSeconds(1), "two", T0.plusSeconds(1));
 
         assertThat(snapshot).extracting(LogLine::text).containsExactly("one");
+    }
+
+    @Test
+    void theStartOfAFailureSurvivesTheLineLimitWithItsContext() {
+        LogBuffer buffer = buffer(5, 10_000_000);
+        int second = 0;
+        for (String text : List.of("ok 1", "ok 2", "ok 3", "ERROR pool exhausted", "  at Pool.take")) {
+            buffer.append(API, T0.plusSeconds(second), text, T0.plusSeconds(second++));
+        }
+        for (int i = 1; i <= 30; i++) {
+            buffer.append(API, T0.plusSeconds(second), "retry " + i, T0.plusSeconds(second++));
+        }
+
+        List<String> kept = texts(buffer, API);
+        assertThat(kept).startsWith("ok 2", "ok 3", "ERROR pool exhausted", "  at Pool.take", "retry 1")
+                .endsWith("retry 26", "retry 27", "retry 28", "retry 29", "retry 30")
+                .doesNotContain("ok 1", "retry 15");
+        assertThat(kept).filteredOn(line -> line.startsWith("[pagerewind] Lines are missing")).hasSize(1);
+        // ok 1, and retry 10 to 25: after the error come ten lines of context
+        assertThat(buffer.droppedLines()).isEqualTo(17);
+    }
+
+    @Test
+    void anErrorStormKeepsItsFirstAndItsLastLines() {
+        LogBuffer buffer = buffer(5, 10_000_000);
+        for (int i = 1; i <= 100; i++) {
+            buffer.append(API, T0.plusSeconds(i), "ERROR " + i, T0.plusSeconds(i));
+        }
+
+        assertThat(texts(buffer, API)).hasSize(20 + 1 + 5).startsWith("ERROR 1", "ERROR 2").endsWith("ERROR 99", "ERROR 100");
+        assertThat(buffer.droppedLines()).isEqualTo(75);
+    }
+
+    @Test
+    void keptErrorsAgeOutOfTheWindowAndReleaseTheirBytes() {
+        LogBuffer buffer = buffer(1, 10_000_000);
+        buffer.append(API, T0, "ERROR early", T0);
+        buffer.append(API, T0.plusSeconds(1), "later", T0.plusSeconds(1));
+        assertThat(texts(buffer, API)).containsExactly("ERROR early", "later");
+
+        buffer.sweep(T0.plus(Duration.ofMinutes(16)));
+
+        assertThat(buffer.containers()).isZero();
+        assertThat(buffer.totalBytes()).isZero();
+    }
+
+    @Test
+    void aNoisyRunningPodDoesNotPushOutADeletedPodsLines() {
+        long oneLine = new LogLine(T0, "x".repeat(100)).bytes();
+        LogBuffer buffer = buffer(1000, oneLine * 10);
+        buffer.append(API, T0, "boom".repeat(25), T0);
+        buffer.markDeleted("shop", API.pod(), T0.plusSeconds(1));
+        for (int i = 2; i <= 100; i++) {
+            buffer.append(WORKER, T0.plusSeconds(i), "n".repeat(100), T0.plusSeconds(i));
+        }
+
+        assertThat(texts(buffer, API)).containsExactly("boom".repeat(25));
+        assertThat(texts(buffer, WORKER)).hasSize(9);
+        assertThat(buffer.totalBytes()).isLessThanOrEqualTo(oneLine * 10);
+    }
+
+    @Test
+    void deletedPodsCannotStarveRunningOnes() {
+        long oneLine = new LogLine(T0, "x".repeat(100)).bytes();
+        LogBuffer buffer = buffer(1000, oneLine * 10);
+        for (int i = 1; i <= 10; i++) {
+            buffer.append(API, T0.plusSeconds(i), "d".repeat(100), T0.plusSeconds(i));
+        }
+        buffer.markDeleted("shop", API.pod(), T0.plusSeconds(11));
+        for (int i = 12; i <= 40; i++) {
+            buffer.append(WORKER, T0.plusSeconds(i), "l".repeat(100), T0.plusSeconds(i));
+        }
+
+        assertThat(texts(buffer, API)).hasSize(5);
+        assertThat(texts(buffer, WORKER)).hasSize(5);
     }
 }
