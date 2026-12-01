@@ -35,7 +35,8 @@ public class CaptureApplication {
     @Bean
     LogBuffer logBuffer(CaptureProperties properties) {
         return new LogBuffer(new Redactor(properties.redactPatterns()), properties.window(),
-                properties.maxLinesPerContainer(), properties.maxBufferSize().toBytes(), properties.deletedPodRetention());
+                properties.maxLinesPerContainer(), properties.maxErrorLinesPerContainer(),
+                properties.maxBufferSize().toBytes(), properties.deletedPodRetention());
     }
 
     @Bean

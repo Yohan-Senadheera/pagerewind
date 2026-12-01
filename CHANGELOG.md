@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- The flight recorder keeps the start of a failure: early error lines pushed out by the line limit stay, with
+  a few lines around them, and the evidence marks that lines are missing.
+- A noisy running pod no longer pushes a deleted pod's lines out of the buffer. Deleted pods can hold at most
+  half of the memory budget before they give up lines too.
+
 ## 0.2.0 (24 Nov 2026)
 
 ### Added
