@@ -5,7 +5,9 @@
 ### Fixed
 
 - The flight recorder keeps the start of a failure: early error lines pushed out by the line limit stay, with
-  a few lines around them, and the evidence marks that lines are missing.
+  a few lines around them. Joined names such as `OutOfMemoryError` and `ValueError`, `err` and klog's `E1201`
+  prefix count as errors; "no error" and empty error fields do not.
+- The evidence marks every place where a full buffer dropped lines.
 - A noisy running pod no longer pushes a deleted pod's lines out of the buffer. Deleted pods can hold at most
   half of the memory budget before they give up lines too.
 

@@ -24,7 +24,8 @@ import java.util.regex.Pattern;
  * <p>Two rules stop noise from pushing the evidence out. The line count drops the oldest lines, which would
  * lose the start of a failure, so the first error lines that fall out, with a few lines around them, are
  * kept in a small reserve. The byte budget evicts the oldest lines of running pods before those of deleted
- * pods, unless deleted pods already hold more than half of it.
+ * pods, unless deleted pods already hold more than half of it. Wherever a limit dropped lines, a snapshot
+ * says so.
  *
  * <p>Every line is redacted before it is stored. All methods are thread-safe.
  */
@@ -34,9 +35,17 @@ final class LogBuffer {
     private static final int CONTEXT_BEFORE = 2;
     private static final int CONTEXT_AFTER = 10;
 
-    /** A heuristic: log levels are not reliable, and stack traces do not carry one. */
-    private static final Pattern ERROR = Pattern.compile(
-            "\\b(?:error|fatal|panic|severe|critical|traceback)\\b|exception\\b|\\bcaused by:", Pattern.CASE_INSENSITIVE);
+    /**
+     * A heuristic: log levels are not reliable, and stack traces do not carry one. Matches words that end in
+     * error or exception (OutOfMemoryError, ValueError), {@code err}, klog's {@code E1201 10:00:00} prefix and
+     * the usual level names, but not "no error" or an empty field such as {@code err=<nil>}.
+     */
+    private static final Pattern ERROR = Pattern.compile("(?<!\\bno )(?<!\\bwithout )(?:error|exception|\\berr)\\b"
+            + "(?![\"']?\\s*[=:]\\s*[\"'<]?(?:null|nil|none|false|0)\\b)"
+            + "|\\b(?:fatal|panic|severe|critical|crit|emerg|traceback)\\b|\\bcaused by:|^[EF]\\d{4} \\d{2}:\\d{2}:",
+            Pattern.CASE_INSENSITIVE);
+
+    static final String GAP = "[pagerewind] Lines are missing here: the buffer was full.";
 
     record ContainerKey(String namespace, String pod, String container) {
     }
@@ -49,14 +58,19 @@ final class LogBuffer {
         }
     }
 
+    /** {@code gapBefore}: when the last line dropped just before this one was logged, null if none was. */
+    private record Reserved(LogLine line, Instant gapBefore) {
+    }
+
     private static final class Entry {
         /** Error lines, with context, that the line limit pushed out; all older than {@link #lines}. */
-        final ArrayDeque<LogLine> reserve = new ArrayDeque<>();
+        final ArrayDeque<Reserved> reserve = new ArrayDeque<>();
         final ArrayDeque<LogLine> lines = new ArrayDeque<>();
         long bytes;
         Instant deletedAt;
         int contextLeft;
-        boolean gap;
+        /** When the last line dropped between {@link #reserve} and {@link #lines} was logged, null if none was. */
+        Instant gap;
 
         boolean isEmpty() {
             return lines.isEmpty() && reserve.isEmpty();
@@ -156,13 +170,20 @@ final class LogBuffer {
     }
 
     private static List<LogLine> linesOf(Entry entry) {
-        List<LogLine> all = new ArrayList<>(entry.reserve);
-        if (!entry.reserve.isEmpty() && entry.gap) {
-            all.add(new LogLine(entry.reserve.peekLast().time(),
-                    "[pagerewind] Lines are missing here and may be missing above: only early errors were kept past the line limit."));
+        List<LogLine> all = new ArrayList<>();
+        for (Reserved reserved : entry.reserve) {
+            addGap(all, reserved.gapBefore());
+            all.add(reserved.line());
         }
+        addGap(all, entry.gap);
         all.addAll(entry.lines);
         return all;
+    }
+
+    private static void addGap(List<LogLine> all, Instant gap) {
+        if (gap != null) {
+            all.add(new LogLine(gap, GAP));
+        }
     }
 
     /** Over the line limit: the oldest line leaves, into the reserve if it belongs to an error. */
@@ -176,10 +197,11 @@ final class LogBuffer {
             entry.contextLeft--;
         }
         if (entry.reserve.size() < maxErrorLinesPerContainer && (error || context || errorFollows(entry))) {
-            entry.reserve.addLast(line);
+            entry.reserve.addLast(new Reserved(line, entry.gap));
+            entry.gap = null;
             return;
         }
-        entry.gap = true;
+        entry.gap = line.time();
         forget(entry, line, true);
     }
 
@@ -193,13 +215,14 @@ final class LogBuffer {
 
     private void trimWindow(Entry entry, Instant now) {
         Instant oldestKept = now.minus(window);
-        for (ArrayDeque<LogLine> lines : List.of(entry.reserve, entry.lines)) {
-            while (!lines.isEmpty() && lines.peekFirst().time().isBefore(oldestKept)) {
-                forget(entry, lines.removeFirst(), false);
-            }
+        while (!entry.reserve.isEmpty() && entry.reserve.peekFirst().line().time().isBefore(oldestKept)) {
+            forget(entry, entry.reserve.removeFirst().line(), false);
         }
-        if (entry.reserve.isEmpty()) {
-            entry.gap = false;
+        while (!entry.lines.isEmpty() && entry.lines.peekFirst().time().isBefore(oldestKept)) {
+            forget(entry, entry.lines.removeFirst(), false);
+        }
+        if (entry.gap != null && entry.gap.isBefore(oldestKept)) {
+            entry.gap = null;
         }
     }
 
@@ -218,15 +241,23 @@ final class LogBuffer {
     private boolean evictOldest(boolean deleted) {
         Entry oldest = oldest(deleted, false);
         if (oldest != null) {
-            oldest.gap = true;
-            forget(oldest, oldest.lines.removeFirst(), true);
+            LogLine line = oldest.lines.removeFirst();
+            oldest.gap = line.time();
+            forget(oldest, line, true);
             return true;
         }
         oldest = oldest(deleted, true);
         if (oldest == null) {
             return false;
         }
-        forget(oldest, oldest.reserve.removeFirst(), true);
+        LogLine line = oldest.reserve.removeFirst().line();
+        Reserved next = oldest.reserve.pollFirst();
+        if (next != null) {
+            oldest.reserve.addFirst(new Reserved(next.line(), next.gapBefore() == null ? line.time() : next.gapBefore()));
+        } else if (oldest.gap == null) {
+            oldest.gap = line.time();
+        }
+        forget(oldest, line, true);
         return true;
     }
 
@@ -234,7 +265,9 @@ final class LogBuffer {
         Entry oldest = null;
         Instant oldestTime = null;
         for (Entry entry : entries.values()) {
-            LogLine first = (reserve ? entry.reserve : entry.lines).peekFirst();
+            LogLine first = reserve
+                    ? (entry.reserve.isEmpty() ? null : entry.reserve.peekFirst().line())
+                    : entry.lines.peekFirst();
             if (first != null && (entry.deletedAt != null) == deleted && (oldest == null || first.time().isBefore(oldestTime))) {
                 oldest = entry;
                 oldestTime = first.time();
