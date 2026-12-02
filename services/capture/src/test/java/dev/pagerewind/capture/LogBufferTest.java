@@ -8,6 +8,8 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class LogBufferTest {
 
@@ -19,9 +21,13 @@ class LogBufferTest {
         return new LogBuffer(new Redactor(List.of()), Duration.ofMinutes(15), maxLines, 20, maxBytes, Duration.ofMinutes(30));
     }
 
-    private static List<String> texts(LogBuffer buffer, ContainerKey key) {
+    private static List<String> withGaps(LogBuffer buffer, ContainerKey key) {
         List<LogLine> lines = buffer.snapshot(k -> k.equals(key)).getOrDefault(key, List.of());
         return lines.stream().map(LogLine::text).toList();
+    }
+
+    private static List<String> texts(LogBuffer buffer, ContainerKey key) {
+        return withGaps(buffer, key).stream().filter(text -> !text.equals(LogBuffer.GAP)).toList();
     }
 
     @Test
@@ -122,7 +128,9 @@ class LogBufferTest {
         assertThat(kept).startsWith("ok 2", "ok 3", "ERROR pool exhausted", "  at Pool.take", "retry 1")
                 .endsWith("retry 26", "retry 27", "retry 28", "retry 29", "retry 30")
                 .doesNotContain("ok 1", "retry 15");
-        assertThat(kept).filteredOn(line -> line.startsWith("[pagerewind] Lines are missing")).hasSize(1);
+        List<String> withGaps = withGaps(buffer, API);
+        assertThat(withGaps).startsWith(LogBuffer.GAP, "ok 2").containsSubsequence("retry 9", LogBuffer.GAP, "retry 26");
+        assertThat(withGaps).filteredOn(LogBuffer.GAP::equals).hasSize(2);
         // ok 1, and retry 10 to 25: after the error come ten lines of context
         assertThat(buffer.droppedLines()).isEqualTo(17);
     }
@@ -134,7 +142,9 @@ class LogBufferTest {
             buffer.append(API, T0.plusSeconds(i), "ERROR " + i, T0.plusSeconds(i));
         }
 
-        assertThat(texts(buffer, API)).hasSize(20 + 1 + 5).startsWith("ERROR 1", "ERROR 2").endsWith("ERROR 99", "ERROR 100");
+        assertThat(texts(buffer, API)).hasSize(20 + 5).startsWith("ERROR 1", "ERROR 2").endsWith("ERROR 99", "ERROR 100");
+        assertThat(withGaps(buffer, API)).containsSubsequence("ERROR 20", LogBuffer.GAP, "ERROR 96")
+                .filteredOn(LogBuffer.GAP::equals).hasSize(1);
         assertThat(buffer.droppedLines()).isEqualTo(75);
     }
 
@@ -180,5 +190,78 @@ class LogBufferTest {
 
         assertThat(texts(buffer, API)).hasSize(5);
         assertThat(texts(buffer, WORKER)).hasSize(5);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"ERROR pool exhausted", "java.lang.OutOfMemoryError: Java heap space",
+        "java.lang.NullPointerException", "ValueError: invalid literal", "TypeError: x is not a function",
+        "Traceback (most recent call last):", "time=10:00 level=err msg=timeout", "[ERR] write failed",
+        "err=\"connection refused\"", "E1201 10:00:00.123456       1 pod.go:42] sync failed",
+        "{\"error\":\"timeout\"}", "Caused by: timeout", "panic: runtime failure"})
+    void keepsTheFirstErrorInItsUsualForms(String error) {
+        assertThat(texts(flooded(error), API)).startsWith(error, "noise 1");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"finished with no error", "stopped without error", "err=<nil>", "{\"error\":null}",
+        "error: none", "0 errors found", "E2E 10 tests", "stderr closed", "GET /errors.css 200"})
+    void doesNotSpendTheReserveOnLinesThatOnlyMentionErrors(String line) {
+        assertThat(texts(flooded(line), API)).containsExactly("noise 26", "noise 27", "noise 28", "noise 29", "noise 30");
+    }
+
+    private static LogBuffer flooded(String first) {
+        LogBuffer buffer = buffer(5, 10_000_000);
+        buffer.append(API, T0, first, T0);
+        for (int i = 1; i <= 30; i++) {
+            buffer.append(API, T0.plusSeconds(i), "noise " + i, T0.plusSeconds(i));
+        }
+        return buffer;
+    }
+
+    @Test
+    void marksMissingLinesWhenNoErrorWasKept() {
+        LogBuffer buffer = flooded("starting");
+
+        assertThat(withGaps(buffer, API)).startsWith(LogBuffer.GAP, "noise 26").hasSize(6);
+    }
+
+    @Test
+    void marksLinesTheByteBudgetTookFromADeletedPod() {
+        long oneLine = new LogLine(T0, "x".repeat(100)).bytes();
+        LogBuffer buffer = buffer(1000, oneLine * 4);
+        for (int i = 1; i <= 4; i++) {
+            buffer.append(API, T0.plusSeconds(i), "d".repeat(100), T0.plusSeconds(i));
+        }
+        buffer.markDeleted("shop", API.pod(), T0.plusSeconds(5));
+        buffer.append(WORKER, T0.plusSeconds(6), "n".repeat(100), T0.plusSeconds(6));
+
+        assertThat(withGaps(buffer, API)).startsWith(LogBuffer.GAP).hasSize(4);
+        assertThat(withGaps(buffer, WORKER)).doesNotContain(LogBuffer.GAP);
+    }
+
+    @Test
+    void marksKeptErrorsTheByteBudgetTookToo() {
+        long oneLine = new LogLine(T0, "x".repeat(100)).bytes();
+        LogBuffer buffer = buffer(1, oneLine * 3);
+        for (int i = 1; i <= 3; i++) {
+            buffer.append(API, T0.plusSeconds(i), "ERROR " + i + "x".repeat(93), T0.plusSeconds(i));
+        }
+        buffer.markDeleted("shop", API.pod(), T0.plusSeconds(4));
+        for (int i = 5; i <= 8; i++) {
+            buffer.append(WORKER, T0.plusSeconds(i), "n".repeat(100), T0.plusSeconds(i));
+        }
+
+        assertThat(texts(buffer, API)).allMatch(line -> line.startsWith("ERROR"));
+        assertThat(withGaps(buffer, API)).contains(LogBuffer.GAP);
+        assertThat(buffer.totalBytes()).isLessThanOrEqualTo(oneLine * 3);
+    }
+
+    @Test
+    void theMarkerGoesWhenTheMissingLinesWouldHaveAgedOut() {
+        LogBuffer buffer = flooded("starting");
+        Instant later = T0.plus(Duration.ofMinutes(16));
+        buffer.append(API, later, "quiet", later);
+
+        assertThat(withGaps(buffer, API)).containsExactly("quiet");
     }
 }
