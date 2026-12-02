@@ -22,16 +22,16 @@ resources:
 # One build for every PageRewind image, pinned by digest. Set by scripts/pin-images.sh in the deploy pull request.
 images:
   - name: ghcr.io/yohan-senadheera/pagerewind-gateway
-    newTag: sha-6fe5b06@sha256:324e49ef3ad13ff872e98b959673b9b0b15722fd487dfcb61e20a6587e8c7a5a
+    newTag: sha-2a6df6d@sha256:191a4c0ac409cd7726da929e711d9381cc2ef5c21730c824a92e83aed0984552
   - name: ghcr.io/yohan-senadheera/pagerewind-ingest
-    newTag: sha-6fe5b06@sha256:073e9564b1df66d98f720e883ee53157a3f60146ce42d04dc5d7453e18dd1e54
+    newTag: sha-2a6df6d@sha256:51fbf765dc33c61e7a9de703bd8f16f075525fd6750888f5ac8bbdc8d35706c4
   - name: ghcr.io/yohan-senadheera/pagerewind-incident
-    newTag: sha-6fe5b06@sha256:f266f5b6f40c11515b67bfa912e9534e45c8e4884ed69a051a697b251c9a239a
+    newTag: sha-2a6df6d@sha256:b3295df33dc15fcae39eb0174d46d7d1c2258225737ee1646b13a4dd25b52f86
   - name: ghcr.io/yohan-senadheera/pagerewind-schedule
-    newTag: sha-6fe5b06@sha256:368ffa94cd71851c5af4f8ba530d56bd2399d5b3aaa94b94fa1ddfaf5a610f13
+    newTag: sha-2a6df6d@sha256:97377d6b6c2e6ae82aca0153af6ce48c95207cea94d09642a8006cc27a68bc2e
   - name: ghcr.io/yohan-senadheera/pagerewind-notify
-    newTag: sha-6fe5b06@sha256:64cfa1021cf6ab9fd9e30733b60f0b0efeadd2b479db4fc879baaab8fd814b77
+    newTag: sha-2a6df6d@sha256:59f9b600d8bc15cf03c7f08b1124ca4506a0caa2faa27f0c6f9708ae2d42bac7
   - name: ghcr.io/yohan-senadheera/pagerewind-status
-    newTag: sha-6fe5b06@sha256:6a89ed0a827a3fbe76dd36a8afac03622b4ba04ef5071323254b68c548fc2972
+    newTag: sha-2a6df6d@sha256:1a5a8236b9f3198c5f4dc65c6ba471f940e3985af199a3cdb8ba8896366f8f35
   - name: ghcr.io/yohan-senadheera/pagerewind-capture
-    newTag: sha-6fe5b06@sha256:4822b970b4d0e42323197e3c606d4dc77967acc4c0c4d839881fd89c71731c2e
+    newTag: sha-2a6df6d@sha256:b500db85a94786dc80c0fb8d172ab3652785d3300efe4d67eb5ac4c9a92fabe4
